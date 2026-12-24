@@ -1,0 +1,109 @@
+name: Update Homebrew Formula
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to update the formula for
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Serialize updates so concurrent runs do not race on the tap branch.
+concurrency:
+  group: update-formula
+  cancel-in-progress: false
+
+jobs:
+  update-formula:
+    name: Update formula
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Set up Homebrew
+        id: brew
+        uses: Homebrew/actions/setup-homebrew@1f8e202ffddf94def7f42f6fa3a482e821489f9c
+
+      - name: Cache Homebrew gems
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.brew.outputs.gems-path }}
+          key: ${{ runner.os }}-rubygems-${{ steps.brew.outputs.gems-hash }}
+          restore-keys: ${{ runner.os }}-rubygems-
+
+      - name: Install Homebrew gems
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: brew install-bundler-gems
+
+      - name: Checkout tap
+        uses: actions/checkout@v7
+        with:
+          repository: jarpex/homebrew-formulae
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          path: tap
+
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: sources
+
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          NAMES="free-llm-rating-macos-apple-silicon free-llm-rating-macos-intel free-llm-rating-linux-amd64 free-llm-rating-linux-arm64"
+          for NAME in $NAMES; do
+            FILE="$NAME.tar.gz"
+            for attempt in 1 2 3 4 5 6; do
+              if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$FILE" --dir .; then
+                break
+              fi
+              if [ "$attempt" = 6 ]; then
+                echo "release has no asset named $FILE" >&2
+                exit 1
+              fi
+              echo "asset $FILE not available yet, retrying" >&2
+              sleep 10
+            done
+            sha256sum "$FILE"
+          done
+
+      - name: Update formula
+        run: |
+          set -euo pipefail
+          VERSION=${TAG#v}
+          NAMES="free-llm-rating-macos-apple-silicon free-llm-rating-linux-amd64 free-llm-rating-linux-arm64 free-llm-rating-macos-intel"
+          ARGS=()
+          for NAME in $NAMES; do
+            FILE="$NAME.tar.gz"
+            SHA256=$(sha256sum "$FILE" | cut -d' ' -f1)
+            ARGS+=("$FILE=$SHA256")
+          done
+          python3 sources/scripts/update-formula.py \
+            tap/Formula/free-llm-rating.rb "$VERSION" "${ARGS[@]}"
+
+      - name: Check formula style
+        working-directory: tap
+        run: brew style Formula/free-llm-rating.rb
+
+      - name: Commit and push
+        working-directory: tap
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/free-llm-rating.rb
+          if git diff --cached --quiet; then
+            echo "formula is already up to date" >&2
+            exit 0
+          fi
+          git commit -m "chore: update free-llm-rating to $TAG"
+          git push

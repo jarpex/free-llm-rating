@@ -1,0 +1,230 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN_NAME: free-llm-rating
+
+jobs:
+  check-tag:
+    name: Check release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout release
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref }}
+          path: release
+
+      - name: Checkout default branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: sources
+
+      - name: Validate tag against Cargo.toml
+        id: check
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION=$(FREE_LLM_RATING_MANIFEST=release/Cargo.toml \
+            sources/scripts/check-release-tag.sh "$TAG")
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  gate:
+    name: Validation gates
+    needs: check-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check-tag.outputs.tag }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
+  build:
+    name: Build (${{ matrix.asset_name }})
+    needs: [check-tag, gate]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_name: free-llm-rating-linux-amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset_name: free-llm-rating-linux-arm64
+          - os: macos-26-intel
+            target: x86_64-apple-darwin
+            asset_name: free-llm-rating-macos-intel
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_name: free-llm-rating-macos-apple-silicon
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_name: free-llm-rating-windows-amd64
+            archive: zip
+          - os: windows-latest
+            target: i686-pc-windows-msvc
+            asset_name: free-llm-rating-windows-i686
+            archive: zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset_name: free-llm-rating-windows-arm64
+            archive: zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check-tag.outputs.tag }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux build dependencies
+        if: startsWith(matrix.os, 'ubuntu-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/package-asset.sh \
+            "${{ matrix.target }}" \
+            "${{ matrix.asset_name }}" \
+            "${{ matrix.archive || 'tar.gz' }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: ${{ matrix.asset_name }}.${{ matrix.archive || 'tar.gz' }}
+          retention-days: 7
+
+  universal-macos:
+    name: Create macOS universal binary
+    needs: [check-tag, build]
+    runs-on: macos-latest
+    steps:
+      - name: Download Intel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: free-llm-rating-macos-intel
+          path: artifacts/intel
+
+      - name: Download Apple Silicon artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: free-llm-rating-macos-apple-silicon
+          path: artifacts/arm
+
+      - name: Merge binaries with lipo
+        run: |
+          mkdir -p temp-intel temp-arm dist
+          tar -xzf artifacts/intel/free-llm-rating-macos-intel.tar.gz -C temp-intel
+          tar -xzf artifacts/arm/free-llm-rating-macos-apple-silicon.tar.gz -C temp-arm
+
+          lipo -create -output dist/${{ env.BIN_NAME }} temp-intel/${{ env.BIN_NAME }} temp-arm/${{ env.BIN_NAME }}
+
+          cp temp-intel/README.md dist/
+          cp temp-intel/LICENSE dist/
+
+          tar -czvf free-llm-rating-macos-universal.tar.gz -C dist .
+
+      - name: Upload universal artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: free-llm-rating-macos-universal
+          path: free-llm-rating-macos-universal.tar.gz
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: [check-tag, build, universal-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: free-llm-rating-*
+          merge-multiple: true
+
+      - name: Check release does not exist yet
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Rebuilding an existing release changes archive hashes and breaks the formula.
+          if gh release view "${{ needs.check-tag.outputs.tag }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release ${{ needs.check-tag.outputs.tag }} already exists" >&2
+            exit 1
+          fi
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check-tag.outputs.tag }}
+          files: artifacts/*
+          generate_release_notes: true
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  formula:
+    name: Update Homebrew formula
+    needs: [check-tag, publish]
+    uses: ./.github/workflows/update-formula.yml
+    with:
+      tag: ${{ needs.check-tag.outputs.tag }}
+    secrets: inherit
