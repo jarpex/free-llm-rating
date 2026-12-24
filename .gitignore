@@ -1,0 +1,13 @@
+/target/
+*.tmp
+*.sqlite
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
+secrets.enc
+.env
+.env.*
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
