@@ -27,7 +27,19 @@ Data by LLM Stats
 
 ---
 
-## Step 1. Install Rust
+## Step 1. Install
+
+### Homebrew (macOS / Linux)
+
+```bash
+brew install jarpex/formulae/free-llm-rating
+```
+
+### Prebuilt binaries
+
+Download an archive for your platform from [GitHub Releases](https://github.com/jarpex/free-llm-rating/releases) and place the binary on your `PATH`.
+
+### From source (Rust)
 
 Install **Rust** (includes `cargo`): https://rustup.rs/
 
