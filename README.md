@@ -35,6 +35,14 @@ Data by LLM Stats
 brew install jarpex/formulae/free-llm-rating
 ```
 
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/jarpex/free-llm-rating/main/scripts/install.ps1 | iex
+```
+
+Installs to `%LOCALAPPDATA%\Programs\free-llm-rating` and adds it to your user `PATH`. Optional env vars: `FREE_LLM_RATING_VERSION`, `FREE_LLM_RATING_INSTALL_DIR`.
+
 ### Prebuilt binaries
 
 Download an archive for your platform from [GitHub Releases](https://github.com/jarpex/free-llm-rating/releases) and place the binary on your `PATH`.
